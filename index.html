@@ -1,0 +1,1161 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>WebGPU Navier-Stokes Fluid Simulation</title>
+<style>
+  body {
+    margin: 0;
+    background: #111;
+    color: #eee;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    height: 100vh;
+    overflow: hidden;
+  }
+  h1 { margin: 8px 0; font-size: 18px; font-weight: 500; }
+  #info { margin-bottom: 8px; font-size: 13px; color: #999; }
+  canvas {
+    background: #000;
+    border: 1px solid #333;
+    border-radius: 6px;
+    cursor: crosshair;
+    image-rendering: pixelated;
+  }
+  #controls {
+    margin-top: 10px;
+    display: flex;
+    gap: 10px;
+    font-size: 12px;
+    flex-wrap: wrap;
+    justify-content: center;
+    max-width: 560px;
+  }
+  #controls label { display: flex; align-items: center; gap: 3px; }
+  #controls input[type=range] { width: 80px; }
+  #controls input[type=color] {
+    width: 24px; height: 20px; border: none; background: transparent;
+    padding: 0; cursor: pointer;
+  }
+  button {
+    background: #2a2a2a;
+    border: 1px solid #444;
+    color: #eee;
+    padding: 3px 8px;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 12px;
+  }
+  button:hover { background: #3a3a3a; }
+  #presetBtns { display: flex; gap: 4px; }
+</style>
+</head>
+<body>
+  <h1>WebGPU Navier-Stokes 流体模拟</h1>
+  <div id="info">拖动鼠标注入染料和力 · 选择预设颜色 · 调整参数实时预览</div>
+  <canvas id="canvas" width="512" height="512"></canvas>
+  <div id="controls">
+    <label>粘度 <input type="range" id="viscosity" min="0" max="0.01" step="0.0001" value="0.0001"></label>
+    <label>速度扩散 <input type="range" id="diffIter" min="1" max="30" step="1" value="4"></label>
+    <label>压力迭代 <input type="range" id="pressIter" min="5" max="80" step="1" value="20"></label>
+    <label>染料扩散 <input type="range" id="dyeDiffIter" min="0" max="20" step="1" value="2"></label>
+    <label>染料衰减 <input type="range" id="dyeDecay" min="0.95" max="1.0" step="0.001" value="0.995"></label>
+    <label>网格 <input type="range" id="gridSize" min="64" max="256" step="32" value="128"></label>
+    <label>BFECC <input type="checkbox" id="bfeccToggle" checked></label>
+    <label>染料色 <input type="color" id="dyeColor" value="#ff3366"></label>
+    <div id="presetBtns">
+      <button data-color="#ff3366" style="background:#ff3366;color:#000">红</button>
+      <button data-color="#33ccff" style="background:#33ccff;color:#000">蓝</button>
+      <button data-color="#66ff66" style="background:#66ff66;color:#000">绿</button>
+      <button data-color="#ffcc00" style="background:#ffcc00;color:#000">黄</button>
+      <button data-color="#ff66ff" style="background:#ff66ff;color:#000">紫</button>
+    </div>
+    <label>显示速度场 <input type="checkbox" id="showVelocity"></label>
+    <button id="resetBtn">重置</button>
+  </div>
+
+<script type="module">
+// ============================================================
+// WGSL 着色器代码
+// ============================================================
+
+// ---------- 工具函数：边界反射 + 双线性采样 ----------
+const WGSL_UTIL = /* wgsl */`
+struct SimParams {
+  dt       : f32,
+  viscosity: f32,
+  gridSize : f32,
+  invGrid  : f32,
+  padding  : vec2f,
+};
+
+fn reflectCoord(coord: vec2i, sz: vec2u) -> vec2i {
+  var c = coord;
+  let sx = i32(sz.x);
+  let sy = i32(sz.y);
+  if (c.x < 0) { c.x = -c.x; }
+  if (c.y < 0) { c.y = -c.y; }
+  if (c.x >= sx) { c.x = 2 * sx - 2 - c.x; }
+  if (c.y >= sy) { c.y = 2 * sy - 2 - c.y; }
+  return c;
+}
+
+fn loadVelNeumann(tex: texture_2d<f32>, coord: vec2i) -> vec2f {
+  let sz = textureDimensions(tex);
+  let rc = reflectCoord(coord, sz);
+  return textureLoad(tex, rc, 0).xy;
+}
+
+fn loadScalNeumann(tex: texture_2d<f32>, coord: vec2i) -> f32 {
+  let sz = textureDimensions(tex);
+  let rc = reflectCoord(coord, sz);
+  return textureLoad(tex, rc, 0).x;
+}
+
+fn loadRgbNeumann(tex: texture_2d<f32>, coord: vec2i) -> vec3f {
+  let sz = textureDimensions(tex);
+  let rc = reflectCoord(coord, sz);
+  return textureLoad(tex, rc, 0).rgb;
+}
+
+fn bilerpNeumann(tex: texture_2d<f32>, uv: vec2f) -> vec2f {
+  let sz : vec2f = vec2f(textureDimensions(tex));
+  let clampedUv = clamp(uv, vec2f(0.0), vec2f(1.0));
+  let pos  : vec2f = clampedUv * sz - 0.5;
+  let pos0 : vec2i = vec2i(floor(pos));
+  let f    : vec2f = pos - vec2f(pos0);
+  let p00  = loadVelNeumann(tex, pos0);
+  let p10  = loadVelNeumann(tex, pos0 + vec2i(1, 0));
+  let p01  = loadVelNeumann(tex, pos0 + vec2i(0, 1));
+  let p11  = loadVelNeumann(tex, pos0 + vec2i(1, 1));
+  let va   = mix(p00, p10, f.x);
+  let vb   = mix(p01, p11, f.x);
+  return mix(va, vb, f.y);
+}
+
+fn bilerpRgbNeumann(tex: texture_2d<f32>, uv: vec2f) -> vec3f {
+  let sz : vec2f = vec2f(textureDimensions(tex));
+  let clampedUv = clamp(uv, vec2f(0.0), vec2f(1.0));
+  let pos  : vec2f = clampedUv * sz - 0.5;
+  let pos0 : vec2i = vec2i(floor(pos));
+  let f    : vec2f = pos - vec2f(pos0);
+  let p00  = loadRgbNeumann(tex, pos0);
+  let p10  = loadRgbNeumann(tex, pos0 + vec2i(1, 0));
+  let p01  = loadRgbNeumann(tex, pos0 + vec2i(0, 1));
+  let p11  = loadRgbNeumann(tex, pos0 + vec2i(1, 1));
+  let va   = mix(p00, p10, f.x);
+  let vb   = mix(p01, p11, f.x);
+  return mix(va, vb, f.y);
+}
+
+@group(0) @binding(0) var<uniform> params: SimParams;
+`;
+
+// ---------- 速度平流着色器 ----------
+const WGSL_ADVECT = /* wgsl */`
+${WGSL_UTIL}
+@group(0) @binding(1) var velIn : texture_2d<f32>;
+@group(0) @binding(2) var velOut: texture_storage_2d<rgba32float, write>;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let sz = textureDimensions(velIn);
+  if (gid.x >= sz.x || gid.y >= sz.y) { return; }
+
+  let uv    = (vec2f(gid.xy) + 0.5) / vec2f(sz);
+  let vel   = textureLoad(velIn, vec2i(gid.xy), 0).xy;
+  let backUv = uv - vel * params.dt;
+  let adv   = bilerpNeumann(velIn, backUv);
+
+  textureStore(velOut, vec2i(gid.xy), vec4f(adv, 0.0, 0.0));
+}
+`;
+
+// ---------- 染料平流着色器（用速度场追踪染料） ----------
+const WGSL_DYE_ADVECT = /* wgsl */`
+${WGSL_UTIL}
+@group(0) @binding(1) var velTex : texture_2d<f32>;
+@group(0) @binding(2) var dyeIn  : texture_2d<f32>;
+@group(0) @binding(3) var dyeOut : texture_storage_2d<rgba32float, write>;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let sz = textureDimensions(dyeIn);
+  if (gid.x >= sz.x || gid.y >= sz.y) { return; }
+
+  let uv    = (vec2f(gid.xy) + 0.5) / vec2f(sz);
+  let vel   = bilerpNeumann(velTex, uv);
+  let backUv = uv - vel * params.dt;
+  let adv   = bilerpRgbNeumann(dyeIn, backUv);
+
+  textureStore(dyeOut, vec2i(gid.xy), vec4f(adv, 1.0));
+}
+`;
+
+// ---------- BFECC 误差修正着色器（通用：速度或染料） ----------
+const WGSL_BFECC_CORRECT = /* wgsl */`
+${WGSL_UTIL}
+@group(0) @binding(1) var texOrig   : texture_2d<f32>;
+@group(0) @binding(2) var texForward: texture_2d<f32>;
+@group(0) @binding(3) var texBack   : texture_2d<f32>;
+@group(0) @binding(4) var texOut    : texture_storage_2d<rgba32float, write>;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let sz = textureDimensions(texOrig);
+  if (gid.x >= sz.x || gid.y >= sz.y) { return; }
+
+  let ix = vec2i(gid.xy);
+  let orig = textureLoad(texOrig, ix, 0).rgba;
+  let fwd  = textureLoad(texForward, ix, 0).rgba;
+  let bwd  = textureLoad(texBack, ix, 0).rgba;
+
+  let corrected = fwd + 0.5 * (orig - bwd);
+
+  textureStore(texOut, ix, corrected);
+}
+`;
+
+// ---------- 速度扩散着色器 ----------
+const WGSL_DIFFUSE = /* wgsl */`
+${WGSL_UTIL}
+@group(0) @binding(1) var velIn : texture_2d<f32>;
+@group(0) @binding(2) var velOut: texture_storage_2d<rgba32float, write>;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let sz = textureDimensions(velIn);
+  if (gid.x >= sz.x || gid.y >= sz.y) { return; }
+
+  let a     = params.dt * params.viscosity * vec2f(sz).x * vec2f(sz).x;
+  let denom = 1.0 + 4.0 * a;
+
+  let ix = vec2i(gid.xy);
+  let c  = textureLoad(velIn, ix, 0).xy;
+  let l  = loadVelNeumann(velIn, ix + vec2i(-1,  0));
+  let r  = loadVelNeumann(velIn, ix + vec2i( 1,  0));
+  let b  = loadVelNeumann(velIn, ix + vec2i( 0, -1));
+  let t  = loadVelNeumann(velIn, ix + vec2i( 0,  1));
+
+  let result = (c + a * (l + r + b + t)) / denom;
+  textureStore(velOut, ix, vec4f(result, 0.0, 0.0));
+}
+`;
+
+// ---------- 染料扩散着色器（标量 Jacobi，RGB 通道） ----------
+const WGSL_DYE_DIFFUSE = /* wgsl */`
+${WGSL_UTIL}
+@group(0) @binding(1) var dyeIn : texture_2d<f32>;
+@group(0) @binding(2) var dyeOut: texture_storage_2d<rgba32float, write>;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let sz = textureDimensions(dyeIn);
+  if (gid.x >= sz.x || gid.y >= sz.y) { return; }
+
+  let a     = params.dt * 0.5 * vec2f(sz).x * vec2f(sz).x;
+  let denom = 1.0 + 4.0 * a;
+
+  let ix = vec2i(gid.xy);
+  let c  = textureLoad(dyeIn, ix, 0).rgb;
+  let l  = loadRgbNeumann(dyeIn, ix + vec2i(-1,  0));
+  let r  = loadRgbNeumann(dyeIn, ix + vec2i( 1,  0));
+  let b  = loadRgbNeumann(dyeIn, ix + vec2i( 0, -1));
+  let t  = loadRgbNeumann(dyeIn, ix + vec2i( 0,  1));
+
+  let result = (c + a * (l + r + b + t)) / denom;
+  textureStore(dyeOut, ix, vec4f(result, 1.0));
+}
+`;
+
+// ---------- 散度计算着色器 ----------
+const WGSL_DIVERGENCE = /* wgsl */`
+${WGSL_UTIL}
+@group(0) @binding(1) var velIn : texture_2d<f32>;
+@group(0) @binding(2) var divOut: texture_storage_2d<r32float, write>;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let sz = textureDimensions(velIn);
+  if (gid.x >= sz.x || gid.y >= sz.y) { return; }
+
+  let ix = vec2i(gid.xy);
+  let l  = loadVelNeumann(velIn, ix + vec2i(-1,  0));
+  let r  = loadVelNeumann(velIn, ix + vec2i( 1,  0));
+  let b  = loadVelNeumann(velIn, ix + vec2i( 0, -1));
+  let t  = loadVelNeumann(velIn, ix + vec2i( 0,  1));
+
+  let div = 0.5 * (r.x - l.x + t.y - b.y);
+  textureStore(divOut, ix, vec4f(div, 0.0, 0.0, 0.0));
+}
+`;
+
+// ---------- 压力 Jacobi 迭代着色器 ----------
+const WGSL_PRESSURE_JACOBI = /* wgsl */`
+${WGSL_UTIL}
+@group(0) @binding(1) var divTex : texture_2d<f32>;
+@group(0) @binding(2) var presIn : texture_2d<f32>;
+@group(0) @binding(3) var presOut: texture_storage_2d<r32float, write>;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let sz = textureDimensions(presIn);
+  if (gid.x >= sz.x || gid.y >= sz.y) { return; }
+
+  let ix = vec2i(gid.xy);
+  let d  = textureLoad(divTex, ix, 0).x;
+  let l  = loadScalNeumann(presIn, ix + vec2i(-1,  0));
+  let r  = loadScalNeumann(presIn, ix + vec2i( 1,  0));
+  let b  = loadScalNeumann(presIn, ix + vec2i( 0, -1));
+  let t  = loadScalNeumann(presIn, ix + vec2i( 0,  1));
+
+  let p = (l + r + b + t - d) * 0.25;
+  textureStore(presOut, ix, vec4f(p, 0.0, 0.0, 0.0));
+}
+`;
+
+// ---------- 压力梯度减法着色器 ----------
+const WGSL_PRESSURE_SUB = /* wgsl */`
+${WGSL_UTIL}
+@group(0) @binding(1) var presIn : texture_2d<f32>;
+@group(0) @binding(2) var velIn  : texture_2d<f32>;
+@group(0) @binding(3) var velOut : texture_storage_2d<rgba32float, write>;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let sz = textureDimensions(presIn);
+  if (gid.x >= sz.x || gid.y >= sz.y) { return; }
+
+  let ix = vec2i(gid.xy);
+  let l  = loadScalNeumann(presIn, ix + vec2i(-1,  0));
+  let r  = loadScalNeumann(presIn, ix + vec2i( 1,  0));
+  let b  = loadScalNeumann(presIn, ix + vec2i( 0, -1));
+  let t  = loadScalNeumann(presIn, ix + vec2i( 0,  1));
+
+  let grad   = vec2f(r - l, t - b) * 0.5;
+  let vel    = textureLoad(velIn, ix, 0).xy;
+  let result = vel - grad;
+
+  textureStore(velOut, ix, vec4f(result, 0.0, 0.0));
+}
+`;
+
+// ---------- 边界强制着色器（零法向速度） ----------
+const WGSL_ENFORCE_BOUNDARY = /* wgsl */`
+${WGSL_UTIL}
+@group(0) @binding(1) var velIn : texture_2d<f32>;
+@group(0) @binding(2) var velOut: texture_storage_2d<rgba32float, write>;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let sz = textureDimensions(velIn);
+  if (gid.x >= sz.x || gid.y >= sz.y) { return; }
+
+  let ix = vec2i(gid.xy);
+  let vel = textureLoad(velIn, ix, 0).xy;
+  var result = vel;
+
+  if (ix.x == 0 || ix.x == i32(sz.x) - 1) {
+    result.x = 0.0;
+  }
+  if (ix.y == 0 || ix.y == i32(sz.y) - 1) {
+    result.y = 0.0;
+  }
+
+  textureStore(velOut, ix, vec4f(result, 0.0, 0.0));
+}
+`;
+
+// ---------- 注入外力 + 染料着色器（鼠标交互） ----------
+const WGSL_ADD_FORCE_DYE = /* wgsl */`
+${WGSL_UTIL}
+struct ForceInput {
+  center  : vec2f,
+  force   : vec2f,
+  radius  : f32,
+  strength: f32,
+  dyeColor: vec3f,
+  dyeStrength: f32,
+};
+
+@group(0) @binding(1) var<uniform> forceInput: ForceInput;
+@group(0) @binding(2) var velIn : texture_2d<f32>;
+@group(0) @binding(3) var velOut: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(4) var dyeIn : texture_2d<f32>;
+@group(0) @binding(5) var dyeOut: texture_storage_2d<rgba32float, write>;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let sz = textureDimensions(velIn);
+  if (gid.x >= sz.x || gid.y >= sz.y) { return; }
+
+  let ix = vec2i(gid.xy);
+  let uv = (vec2f(ix) + 0.5) / vec2f(sz);
+  let d  = distance(uv, forceInput.center);
+
+  let prevVel = textureLoad(velIn, ix, 0).xy;
+  let prevDye = textureLoad(dyeIn, ix, 0).rgb;
+
+  var velResult = prevVel;
+  var dyeResult = prevDye;
+
+  if (d < forceInput.radius) {
+    let falloff = 1.0 - d / forceInput.radius;
+    velResult = prevVel + forceInput.force * forceInput.strength * falloff;
+    dyeResult = prevDye + forceInput.dyeColor * forceInput.dyeStrength * falloff;
+    dyeResult = clamp(dyeResult, vec3f(0.0), vec3f(1.0));
+  }
+
+  textureStore(velOut, ix, vec4f(velResult, 0.0, 0.0));
+  textureStore(dyeOut, ix, vec4f(dyeResult, 1.0));
+}
+`;
+
+// ---------- 染料衰减着色器 ----------
+const WGSL_DYE_DECAY = /* wgsl */`
+${WGSL_UTIL}
+struct DecayParams {
+  decayFactor: f32,
+  padding: vec3f,
+};
+
+@group(0) @binding(0) var<uniform> decayUniform: DecayParams;
+@group(0) @binding(1) var dyeIn : texture_2d<f32>;
+@group(0) @binding(2) var dyeOut: texture_storage_2d<rgba32float, write>;
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let sz = textureDimensions(dyeIn);
+  if (gid.x >= sz.x || gid.y >= sz.y) { return; }
+
+  let ix = vec2i(gid.xy);
+  let dye = textureLoad(dyeIn, ix, 0).rgb;
+  let result = dye * decayUniform.decayFactor;
+  textureStore(dyeOut, ix, vec4f(result, 1.0));
+}
+`;
+
+// ---------- 渲染着色器（染料 + 可选速度场叠加） ----------
+const WGSL_RENDER = /* wgsl */`
+struct RenderParams {
+  showVelocity: f32,
+  padding: vec3f,
+};
+
+@group(0) @binding(0) var<uniform> renderUniform: RenderParams;
+@group(0) @binding(1) var dyeTex: texture_2d<f32>;
+@group(0) @binding(2) var velTex: texture_2d<f32>;
+
+struct VSOut {
+  @builtin(position) pos: vec4f,
+  @location(0) uv: vec2f,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vi: u32) -> VSOut {
+  var positions = array<vec2f, 6>(
+    vec2f(-1.0, -1.0), vec2f( 1.0, -1.0), vec2f(-1.0,  1.0),
+    vec2f(-1.0,  1.0), vec2f( 1.0, -1.0), vec2f( 1.0,  1.0)
+  );
+  var uvs = array<vec2f, 6>(
+    vec2f(0.0, 1.0), vec2f(1.0, 1.0), vec2f(0.0, 0.0),
+    vec2f(0.0, 0.0), vec2f(1.0, 1.0), vec2f(1.0, 0.0)
+  );
+  var out: VSOut;
+  out.pos = vec4f(positions[vi], 0.0, 1.0);
+  out.uv  = uvs[vi];
+  return out;
+}
+
+@fragment
+fn fs_main(@location(0) uv: vec2f) -> @location(0) vec4f {
+  let dyeSz = textureDimensions(dyeTex);
+  let dyeIx = vec2i(uv * vec2f(dyeSz));
+  let dye = textureLoad(dyeTex, clamp(dyeIx, vec2i(0), vec2i(dyeSz) - vec2i(1)), 0).rgb;
+
+  var color = dye;
+
+  if (renderUniform.showVelocity > 0.5) {
+    let velSz = textureDimensions(velTex);
+    let velIx = vec2i(uv * vec2f(velSz));
+    let vel = textureLoad(velTex, clamp(velIx, vec2i(0), vec2i(velSz) - vec2i(1)), 0).xy;
+    let speed = length(vel);
+
+    let hue = atan2(vel.y, vel.x);
+    let normHue = (hue + 3.14159265) / (2.0 * 3.14159265);
+    var vr = 0.5 + 0.5 * cos(6.2831853 * normHue);
+    var vg = 0.5 + 0.5 * cos(6.2831853 * normHue + 2.0943951);
+    var vb = 0.5 + 0.5 * cos(6.2831853 * normHue + 4.1887902);
+    var velColor = vec3f(vr, vg, vb);
+    velColor = velColor * min(speed * 30.0, 1.0);
+
+    color = mix(color, velColor, 0.4);
+
+    let gridCoord = uv * vec2f(velSz);
+    let cell = fract(gridCoord);
+    if (cell.x < 0.08 || cell.y < 0.08) {
+      let normVel = normalize(vel + vec2f(1e-6));
+      let dotP = dot(cell - 0.5, normVel);
+      if (dotP > 0.45 && dotP < 0.52 && speed > 0.01) {
+        color = mix(color, vec3f(1.0), 0.6);
+      }
+    }
+  }
+
+  return vec4f(color, 1.0);
+}
+`;
+
+// ============================================================
+// JavaScript 主程序
+// ============================================================
+
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('webgpu');
+
+if (!ctx) {
+  document.body.innerHTML = '<p style="color:#f66;padding:40px;text-align:center">你的浏览器不支持 WebGPU。请使用 Chrome 113+ 或 Edge 113+。</p>';
+  throw new Error('WebGPU not supported');
+}
+
+const adapter = await navigator.gpu.requestAdapter();
+const device = await adapter.requestDevice();
+
+let GRID_SIZE = parseInt(document.getElementById('gridSize').value);
+const CANVAS_SIZE = canvas.width;
+
+// ---------- 纹理工厂 ----------
+function createVelocityTexture() {
+  return device.createTexture({
+    size: [GRID_SIZE, GRID_SIZE],
+    format: 'rgba32float',
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_DST,
+  });
+}
+function createScalarTexture() {
+  return device.createTexture({
+    size: [GRID_SIZE, GRID_SIZE],
+    format: 'r32float',
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_DST,
+  });
+}
+function createDyeTexture() {
+  return device.createTexture({
+    size: [GRID_SIZE, GRID_SIZE],
+    format: 'rgba32float',
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_DST,
+  });
+}
+
+let velA = createVelocityTexture();
+let velB = createVelocityTexture();
+let velC = createVelocityTexture();
+let pressureA = createScalarTexture();
+let pressureB = createScalarTexture();
+let divergence = createScalarTexture();
+let dyeA = createDyeTexture();
+let dyeB = createDyeTexture();
+let dyeC = createDyeTexture();
+
+// ---------- Uniform 缓冲区 ----------
+const paramsBuffer = device.createBuffer({
+  size: 32,
+  usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+});
+
+const forceBuffer = device.createBuffer({
+  size: 64,
+  usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+});
+
+const decayBuffer = device.createBuffer({
+  size: 16,
+  usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+});
+
+const renderUniformBuffer = device.createBuffer({
+  size: 16,
+  usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+});
+
+function updateParams(dt, viscosity) {
+  const data = new Float32Array([dt, viscosity, GRID_SIZE, 1.0 / GRID_SIZE, 0, 0, 0, 0]);
+  device.queue.writeBuffer(paramsBuffer, 0, data);
+}
+
+// ---------- 管线工厂 ----------
+function createComputePipeline(shaderCode, bindGroupLayout) {
+  const module = device.createShaderModule({ code: shaderCode });
+  return device.createComputePipeline({
+    layout: device.createPipelineLayout({ bindGroupLayouts: [bindGroupLayout] }),
+    compute: { module, entryPoint: 'main' },
+  });
+}
+
+function createVelLayout() {
+  return device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
+      { binding: 2, visibility: GPUShaderStage.COMPUTE, storageTexture: { format: 'rgba32float' } },
+    ],
+  });
+}
+
+function createDyeAdvectLayout() {
+  return device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
+      { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
+      { binding: 3, visibility: GPUShaderStage.COMPUTE, storageTexture: { format: 'rgba32float' } },
+    ],
+  });
+}
+
+function createBfeccLayout() {
+  return device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
+      { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
+      { binding: 3, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
+      { binding: 4, visibility: GPUShaderStage.COMPUTE, storageTexture: { format: 'rgba32float' } },
+    ],
+  });
+}
+
+function createPressureLayout() {
+  return device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
+      { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
+      { binding: 3, visibility: GPUShaderStage.COMPUTE, storageTexture: { format: 'r32float' } },
+    ],
+  });
+}
+
+function createSubLayout() {
+  return device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
+      { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
+      { binding: 3, visibility: GPUShaderStage.COMPUTE, storageTexture: { format: 'rgba32float' } },
+    ],
+  });
+}
+
+function createDivLayout() {
+  return device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
+      { binding: 2, visibility: GPUShaderStage.COMPUTE, storageTexture: { format: 'r32float' } },
+    ],
+  });
+}
+
+function createForceDyeLayout() {
+  return device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+      { binding: 2, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
+      { binding: 3, visibility: GPUShaderStage.COMPUTE, storageTexture: { format: 'rgba32float' } },
+      { binding: 4, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
+      { binding: 5, visibility: GPUShaderStage.COMPUTE, storageTexture: { format: 'rgba32float' } },
+    ],
+  });
+}
+
+function createBoundaryLayout() {
+  return device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
+      { binding: 2, visibility: GPUShaderStage.COMPUTE, storageTexture: { format: 'rgba32float' } },
+    ],
+  });
+}
+
+function createDecayLayout() {
+  return device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
+      { binding: 2, visibility: GPUShaderStage.COMPUTE, storageTexture: { format: 'rgba32float' } },
+    ],
+  });
+}
+
+function createRenderLayout() {
+  return device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'unfilterable-float' } },
+      { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'unfilterable-float' } },
+    ],
+  });
+}
+
+// ---------- 构建所有管线 ----------
+const advectPipeline      = createComputePipeline(WGSL_ADVECT,           createVelLayout());
+const dyeAdvectPipeline   = createComputePipeline(WGSL_DYE_ADVECT,       createDyeAdvectLayout());
+const bfeccCorrectPipeline = createComputePipeline(WGSL_BFECC_CORRECT,   createBfeccLayout());
+const diffusePipeline     = createComputePipeline(WGSL_DIFFUSE,          createVelLayout());
+const dyeDiffusePipeline  = createComputePipeline(WGSL_DYE_DIFFUSE,      createVelLayout());
+const divergencePipeline  = createComputePipeline(WGSL_DIVERGENCE,       createDivLayout());
+const jacobiPipeline      = createComputePipeline(WGSL_PRESSURE_JACOBI,  createPressureLayout());
+const pressureSubPipeline = createComputePipeline(WGSL_PRESSURE_SUB,     createSubLayout());
+const boundaryPipeline    = createComputePipeline(WGSL_ENFORCE_BOUNDARY, createBoundaryLayout());
+const forceDyePipeline    = createComputePipeline(WGSL_ADD_FORCE_DYE,    createForceDyeLayout());
+const dyeDecayPipeline    = createComputePipeline(WGSL_DYE_DECAY,        createDecayLayout());
+
+const renderModule = device.createShaderModule({ code: WGSL_RENDER });
+const renderPipeline = device.createRenderPipeline({
+  layout: device.createPipelineLayout({ bindGroupLayouts: [createRenderLayout()] }),
+  vertex:   { module: renderModule, entryPoint: 'vs_main' },
+  fragment: { module: renderModule, entryPoint: 'fs_main', targets: [{ format: navigator.gpu.getPreferredCanvasFormat() }] },
+  primitive: { topology: 'triangle-list' },
+});
+
+// ---------- Bind Group 工厂 ----------
+function createVelBindGroup(pipeline, velInTex, velOutTex) {
+  return device.createBindGroup({
+    layout: pipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: paramsBuffer } },
+      { binding: 1, resource: velInTex.createView() },
+      { binding: 2, resource: velOutTex.createView() },
+    ],
+  });
+}
+
+function createDyeAdvectBindGroup(velTex, dyeInTex, dyeOutTex) {
+  return device.createBindGroup({
+    layout: dyeAdvectPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: paramsBuffer } },
+      { binding: 1, resource: velTex.createView() },
+      { binding: 2, resource: dyeInTex.createView() },
+      { binding: 3, resource: dyeOutTex.createView() },
+    ],
+  });
+}
+
+function createBfeccBindGroup(origTex, fwdTex, bwdTex, outTex) {
+  return device.createBindGroup({
+    layout: bfeccCorrectPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: paramsBuffer } },
+      { binding: 1, resource: origTex.createView() },
+      { binding: 2, resource: fwdTex.createView() },
+      { binding: 3, resource: bwdTex.createView() },
+      { binding: 4, resource: outTex.createView() },
+    ],
+  });
+}
+
+function createDivBindGroup(velTex, divTex) {
+  return device.createBindGroup({
+    layout: divergencePipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: paramsBuffer } },
+      { binding: 1, resource: velTex.createView() },
+      { binding: 2, resource: divTex.createView() },
+    ],
+  });
+}
+
+function createJacobiBindGroup(divTex, presInTex, presOutTex) {
+  return device.createBindGroup({
+    layout: jacobiPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: paramsBuffer } },
+      { binding: 1, resource: divTex.createView() },
+      { binding: 2, resource: presInTex.createView() },
+      { binding: 3, resource: presOutTex.createView() },
+    ],
+  });
+}
+
+function createSubBindGroup(presTex, velInTex, velOutTex) {
+  return device.createBindGroup({
+    layout: pressureSubPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: paramsBuffer } },
+      { binding: 1, resource: presTex.createView() },
+      { binding: 2, resource: velInTex.createView() },
+      { binding: 3, resource: velOutTex.createView() },
+    ],
+  });
+}
+
+function createForceDyeBindGroup(velInTex, velOutTex, dyeInTex, dyeOutTex) {
+  return device.createBindGroup({
+    layout: forceDyePipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: paramsBuffer } },
+      { binding: 1, resource: { buffer: forceBuffer } },
+      { binding: 2, resource: velInTex.createView() },
+      { binding: 3, resource: velOutTex.createView() },
+      { binding: 4, resource: dyeInTex.createView() },
+      { binding: 5, resource: dyeOutTex.createView() },
+    ],
+  });
+}
+
+function createBoundaryBindGroup(velInTex, velOutTex) {
+  return device.createBindGroup({
+    layout: boundaryPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: paramsBuffer } },
+      { binding: 1, resource: velInTex.createView() },
+      { binding: 2, resource: velOutTex.createView() },
+    ],
+  });
+}
+
+function createDecayBindGroup(dyeInTex, dyeOutTex) {
+  return device.createBindGroup({
+    layout: dyeDecayPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: decayBuffer } },
+      { binding: 1, resource: dyeInTex.createView() },
+      { binding: 2, resource: dyeOutTex.createView() },
+    ],
+  });
+}
+
+function createRenderBindGroup(dyeTex, velTex) {
+  return device.createBindGroup({
+    layout: renderPipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: renderUniformBuffer } },
+      { binding: 1, resource: dyeTex.createView() },
+      { binding: 2, resource: velTex.createView() },
+    ],
+  });
+}
+
+function dispatchCompute(encoder, pipeline, bindGroup, size) {
+  const pass = encoder.beginComputePass();
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0, bindGroup);
+  pass.dispatchWorkgroups(Math.ceil(size / 8), Math.ceil(size / 8), 1);
+  pass.end();
+}
+
+// ---------- 鼠标状态 ----------
+let mouseX = 0, mouseY = 0, prevMouseX = 0, prevMouseY = 0;
+let isMouseDown = false;
+let currentDyeColor = [1.0, 0.2, 0.4];
+
+function hexToRgb(hex) {
+  const r = parseInt(hex.slice(1, 3), 16) / 255;
+  const g = parseInt(hex.slice(3, 5), 16) / 255;
+  const b = parseInt(hex.slice(5, 7), 16) / 255;
+  return [r, g, b];
+}
+
+function addForceAndDye(encoder) {
+  if (!isMouseDown) return;
+
+  const rect = canvas.getBoundingClientRect();
+  const cx = (mouseX - rect.left) / rect.width;
+  const cy = 1.0 - (mouseY - rect.top) / rect.height;
+  const dx = (mouseX - prevMouseX) / rect.width;
+  const dy = -(mouseY - prevMouseY) / rect.height;
+
+  const forceData = new Float32Array([
+    cx, cy,
+    dx * 8.0, dy * 8.0,
+    0.08,
+    2.5,
+    currentDyeColor[0], currentDyeColor[1], currentDyeColor[2],
+    1.5,
+    0.0, 0.0, 0.0,
+  ]);
+  device.queue.writeBuffer(forceBuffer, 0, forceData);
+
+  const bg = createForceDyeBindGroup(velA, velB, dyeA, dyeB);
+  dispatchCompute(encoder, forceDyePipeline, bg, GRID_SIZE);
+
+  let tmp;
+  tmp = velA; velA = velB; velB = tmp;
+  tmp = dyeA; dyeA = dyeB; dyeB = tmp;
+}
+
+function enforceBoundary(encoder, velIn, velOut) {
+  const bg = createBoundaryBindGroup(velIn, velOut);
+  dispatchCompute(encoder, boundaryPipeline, bg, GRID_SIZE);
+  return [velOut, velIn];
+}
+
+// ---------- 主步进 ----------
+function step(dt) {
+  const encoder = device.createCommandEncoder();
+  updateParams(dt, parseFloat(document.getElementById('viscosity').value));
+
+  const diffIters = parseInt(document.getElementById('diffIter').value);
+  const pressIters = parseInt(document.getElementById('pressIter').value);
+  const dyeDiffIters = parseInt(document.getElementById('dyeDiffIter').value);
+  const dyeDecay = parseFloat(document.getElementById('dyeDecay').value);
+  const useBfecc = document.getElementById('bfeccToggle').checked;
+
+  // 1. 注入力 + 染料（鼠标交互）
+  addForceAndDye(encoder);
+
+  // 2. 速度平流
+  if (useBfecc) {
+    let bgFwd = createVelBindGroup(advectPipeline, velA, velB);
+    dispatchCompute(encoder, advectPipeline, bgFwd, GRID_SIZE);
+
+    updateParams(-dt, parseFloat(document.getElementById('viscosity').value));
+    let bgBwd = createVelBindGroup(advectPipeline, velB, velC);
+    dispatchCompute(encoder, advectPipeline, bgBwd, GRID_SIZE);
+    updateParams(dt, parseFloat(document.getElementById('viscosity').value));
+
+    let bgCorr = createBfeccBindGroup(velA, velB, velC, velB);
+    dispatchCompute(encoder, bfeccCorrectPipeline, bgCorr, GRID_SIZE);
+  } else {
+    let bgAdv = createVelBindGroup(advectPipeline, velA, velB);
+    dispatchCompute(encoder, advectPipeline, bgAdv, GRID_SIZE);
+  }
+  let tmp = velA; velA = velB; velB = tmp;
+  [velA, velB] = enforceBoundary(encoder, velA, velB);
+
+  // 3. 染料平流
+  if (useBfecc) {
+    // 前向
+    let bgFwd = createDyeAdvectBindGroup(velA, dyeA, dyeB);
+    dispatchCompute(encoder, dyeAdvectPipeline, bgFwd, GRID_SIZE);
+
+    // 后向
+    updateParams(-dt, parseFloat(document.getElementById('viscosity').value));
+    let bgBwd = createDyeAdvectBindGroup(velA, dyeB, dyeC);
+    dispatchCompute(encoder, dyeAdvectPipeline, bgBwd, GRID_SIZE);
+    updateParams(dt, parseFloat(document.getElementById('viscosity').value));
+
+    // 修正
+    let bgCorr = createBfeccBindGroup(dyeA, dyeB, dyeC, dyeB);
+    dispatchCompute(encoder, bfeccCorrectPipeline, bgCorr, GRID_SIZE);
+  } else {
+    let bgAdv = createDyeAdvectBindGroup(velA, dyeA, dyeB);
+    dispatchCompute(encoder, dyeAdvectPipeline, bgAdv, GRID_SIZE);
+  }
+  tmp = dyeA; dyeA = dyeB; dyeB = tmp;
+
+  // 4. 速度扩散
+  for (let i = 0; i < diffIters; i++) {
+    const bg = createVelBindGroup(diffusePipeline, velA, velB);
+    dispatchCompute(encoder, diffusePipeline, bg, GRID_SIZE);
+    tmp = velA; velA = velB; velB = tmp;
+  }
+  [velA, velB] = enforceBoundary(encoder, velA, velB);
+
+  // 5. 染料扩散
+  for (let i = 0; i < dyeDiffIters; i++) {
+    const bg = createVelBindGroup(dyeDiffusePipeline, dyeA, dyeB);
+    dispatchCompute(encoder, dyeDiffusePipeline, bg, GRID_SIZE);
+    tmp = dyeA; dyeA = dyeB; dyeB = tmp;
+  }
+
+  // 6. 染料衰减
+  const decayData = new Float32Array([dyeDecay, 0, 0, 0]);
+  device.queue.writeBuffer(decayBuffer, 0, decayData);
+  const bgDecay = createDecayBindGroup(dyeA, dyeB);
+  dispatchCompute(encoder, dyeDecayPipeline, bgDecay, GRID_SIZE);
+  tmp = dyeA; dyeA = dyeB; dyeB = tmp;
+
+  // 7. 压力投影
+  const bgDiv = createDivBindGroup(velA, divergence);
+  dispatchCompute(encoder, divergencePipeline, bgDiv, GRID_SIZE);
+
+  for (let i = 0; i < pressIters; i++) {
+    const bg = createJacobiBindGroup(divergence, pressureA, pressureB);
+    dispatchCompute(encoder, jacobiPipeline, bg, GRID_SIZE);
+    tmp = pressureA; pressureA = pressureB; pressureB = tmp;
+  }
+
+  const bgSub = createSubBindGroup(pressureA, velA, velB);
+  dispatchCompute(encoder, pressureSubPipeline, bgSub, GRID_SIZE);
+  tmp = velA; velA = velB; velB = tmp;
+  [velA, velB] = enforceBoundary(encoder, velA, velB);
+
+  device.queue.submit([encoder.finish()]);
+}
+
+// ---------- 渲染 ----------
+function render() {
+  const encoder = device.createCommandEncoder();
+  const showVel = document.getElementById('showVelocity').checked ? 1.0 : 0.0;
+  device.queue.writeBuffer(renderUniformBuffer, 0, new Float32Array([showVel, 0, 0, 0]));
+
+  const bg = createRenderBindGroup(dyeA, velA);
+
+  const renderPass = encoder.beginRenderPass({
+    colorAttachments: [{
+      view: ctx.getCurrentTexture().createView(),
+      clearValue: { r: 0, g: 0, b: 0.02, a: 1 },
+      loadOp: 'clear',
+      storeOp: 'store',
+    }],
+  });
+  renderPass.setPipeline(renderPipeline);
+  renderPass.setBindGroup(0, bg);
+  renderPass.draw(6, 1, 0, 0);
+  renderPass.end();
+
+  device.queue.submit([encoder.finish()]);
+}
+
+// ---------- 主循环 ----------
+let lastTime = performance.now();
+function frame(now) {
+  const dt = Math.min((now - lastTime) / 1000, 0.033);
+  lastTime = now;
+
+  step(dt);
+  render();
+
+  prevMouseX = mouseX;
+  prevMouseY = mouseY;
+  requestAnimationFrame(frame);
+}
+
+// ---------- 事件监听 ----------
+canvas.addEventListener('mousedown', (e) => {
+  isMouseDown = true;
+  mouseX = e.clientX;
+  mouseY = e.clientY;
+  prevMouseX = mouseX;
+  prevMouseY = mouseY;
+});
+canvas.addEventListener('mousemove', (e) => {
+  mouseX = e.clientX;
+  mouseY = e.clientY;
+});
+canvas.addEventListener('mouseup', () => { isMouseDown = false; });
+canvas.addEventListener('mouseleave', () => { isMouseDown = false; });
+
+canvas.addEventListener('touchstart', (e) => {
+  e.preventDefault();
+  const t = e.touches[0];
+  isMouseDown = true;
+  mouseX = t.clientX;
+  mouseY = t.clientY;
+  prevMouseX = mouseX;
+  prevMouseY = mouseY;
+}, { passive: false });
+canvas.addEventListener('touchmove', (e) => {
+  e.preventDefault();
+  const t = e.touches[0];
+  mouseX = t.clientX;
+  mouseY = t.clientY;
+}, { passive: false });
+canvas.addEventListener('touchend', () => { isMouseDown = false; });
+
+// ---------- 颜色选择 ----------
+document.getElementById('dyeColor').addEventListener('input', (e) => {
+  currentDyeColor = hexToRgb(e.target.value);
+});
+document.querySelectorAll('#presetBtns button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const color = btn.dataset.color;
+    document.getElementById('dyeColor').value = color;
+    currentDyeColor = hexToRgb(color);
+  });
+});
+
+// ---------- 重置 ----------
+document.getElementById('resetBtn').addEventListener('click', () => {
+  const encoder = device.createCommandEncoder();
+  const zeroData = new Float32Array(GRID_SIZE * GRID_SIZE * 4);
+  const tempBuf = device.createBuffer({
+    size: zeroData.byteLength,
+    usage: GPUBufferUsage.COPY_SRC,
+    mappedAtCreation: true,
+  });
+  new Float32Array(tempBuf.getMappedRange()).set(zeroData);
+  tempBuf.unmap();
+
+  for (const tex of [velA, velB, velC]) {
+    encoder.copyBufferToTexture(
+      { buffer: tempBuf, bytesPerRow: GRID_SIZE * 16 },
+      { texture: tex },
+      { width: GRID_SIZE, height: GRID_SIZE }
+    );
+  }
+  const zeroScalar = new Float32Array(GRID_SIZE * GRID_SIZE);
+  const tempBuf2 = device.createBuffer({
+    size: zeroScalar.byteLength,
+    usage: GPUBufferUsage.COPY_SRC,
+    mappedAtCreation: true,
+  });
+  new Float32Array(tempBuf2.getMappedRange()).set(zeroScalar);
+  tempBuf2.unmap();
+  for (const tex of [pressureA, pressureB, divergence]) {
+    encoder.copyBufferToTexture(
+      { buffer: tempBuf2, bytesPerRow: GRID_SIZE * 4 },
+      { texture: tex },
+      { width: GRID_SIZE, height: GRID_SIZE }
+    );
+  }
+  // 染料重置为黑色（alpha=1）
+  const blackDye = new Float32Array(GRID_SIZE * GRID_SIZE * 4);
+  // alpha 通道设为 1
+  for (let i = 3; i < blackDye.length; i += 4) blackDye[i] = 1.0;
+  const tempBuf3 = device.createBuffer({
+    size: blackDye.byteLength,
+    usage: GPUBufferUsage.COPY_SRC,
+    mappedAtCreation: true,
+  });
+  new Float32Array(tempBuf3.getMappedRange()).set(blackDye);
+  tempBuf3.unmap();
+  for (const tex of [dyeA, dyeB, dyeC]) {
+    encoder.copyBufferToTexture(
+      { buffer: tempBuf3, bytesPerRow: GRID_SIZE * 16 },
+      { texture: tex },
+      { width: GRID_SIZE, height: GRID_SIZE }
+    );
+  }
+  device.queue.submit([encoder.finish()]);
+});
+
+// ---------- 网格大小变化 ----------
+document.getElementById('gridSize').addEventListener('change', (e) => {
+  GRID_SIZE = parseInt(e.target.value);
+  velA.destroy(); velB.destroy(); velC.destroy();
+  pressureA.destroy(); pressureB.destroy();
+  divergence.destroy();
+  dyeA.destroy(); dyeB.destroy(); dyeC.destroy();
+  velA = createVelocityTexture();
+  velB = createVelocityTexture();
+  velC = createVelocityTexture();
+  pressureA = createScalarTexture();
+  pressureB = createScalarTexture();
+  divergence = createScalarTexture();
+  dyeA = createDyeTexture();
+  dyeB = createDyeTexture();
+  dyeC = createDyeTexture();
+});
+
+// ---------- 配置 Canvas ----------
+ctx.configure({
+  device,
+  format: navigator.gpu.getPreferredCanvasFormat(),
+  alphaMode: 'premultiplied',
+});
+
+// ---------- 启动 ----------
+requestAnimationFrame(frame);
+
+</script>
+</body>
+</html>
